@@ -89,7 +89,7 @@ int inputs[sizeof(wiredDigitals) / sizeof(wiredDigitals[0])];
   float MIN_DELTA = 2.0f;
   int FALL_THRESHOLD = 3;
 
-  float lastValue = 0.0f;
+  float trendPeak = 0.0f;
   int fallingCount = 0;
   unsigned long lastMeasure = 0;
   bool firstTrendSample = true;
@@ -175,6 +175,7 @@ int inputs[sizeof(wiredDigitals) / sizeof(wiredDigitals[0])];
             timer = millis();
           }
           break;
+          /*
         case PUMP_RUNNING_OFF:
           digitalWrite(pin, LOW);
           if (millis() - offTime >= timer) {
@@ -182,6 +183,7 @@ int inputs[sizeof(wiredDigitals) / sizeof(wiredDigitals[0])];
             timer = millis();
           }
           break;
+          */
         case PUMP_RUNNING:
           digitalWrite(pin, HIGH);
           break;
@@ -190,7 +192,7 @@ int inputs[sizeof(wiredDigitals) / sizeof(wiredDigitals[0])];
 
     void start() {
       timer = millis();
-      state = PUMP_RUNNING_ON;
+      state = PUMP_RUNNING;
     }
 
     void stop() {
@@ -437,6 +439,7 @@ void processCommand(Message &message) {
     }
 
     fallingCount = 0;
+    trendPeak = 0.0f;
     firstTrendSample = true;
     lastMeasure = millis();
 
@@ -606,6 +609,48 @@ void processCommand(Message &message) {
 #pragma endregion
 
 #pragma region Measure Handler
+bool updateTrend() {
+    unsigned long now = millis();
+
+    if (!measurement.valid || !isfinite(measurement.value)) {
+        return false;
+    }
+
+    float currentValue = measurement.value;
+
+    // Első érvényes minta: kiinduló csúcsérték
+    if (firstTrendSample) {
+        trendPeak = currentValue;
+        firstTrendSample = false;
+        fallingCount = 0;
+        return false;
+    }
+
+    // Új maximum esetén frissítjük a csúcsot
+    if (currentValue > trendPeak) {
+        trendPeak = currentValue;
+        fallingCount = 0;
+        return false;
+    }
+
+    // Ha visszatér a csúcs közelébe, megszakad az esés
+    if (currentValue > trendPeak - MIN_DELTA) {
+        fallingCount = 0;
+        return false;
+    }
+
+    // A csúcshoz képest tartós nyomásesés számlálása
+    if (now - lastMeasure >= MEASURE_INTERVAL_MS) {
+        lastMeasure = now;
+
+        if (fallingCount < FALL_THRESHOLD) {
+            fallingCount++;
+        }
+    }
+
+    return fallingCount >= FALL_THRESHOLD;
+}
+
 void updateMeasure() {
   switch (measurement.status) {
 
@@ -627,47 +672,22 @@ void updateMeasure() {
       break;
 
     case MEASURE_WAITING_VALVE3_CLOSE:
-      if (millis() - pumpStartTime >= VALVE3_CLOSE_DELAY_MS) {
-        startCloseValve(valve3, "");
-        measurement.status = MEASURE_RUNNING;
-      }
-      break;
+        if (updateTrend()) {
+            measurement.status = MEASURE_FALL_DETECTED;
+            break;
+        }
+
+        if (millis() - pumpStartTime >= VALVE3_CLOSE_DELAY_MS) {
+            startCloseValve(valve3, "");
+            measurement.status = MEASURE_RUNNING;
+        }
+        break;
 
     case MEASURE_RUNNING:
-        unsigned long now = millis();
-
-        if (now - lastMeasure < MEASURE_INTERVAL_MS) {
-            break;
-        }
-
-        lastMeasure = now;
-
-        if (!measurement.valid || !isfinite(measurement.value)) {
-            break;
-        }
-
-        float currentValue = pt1.EU;
-
-        if (firstTrendSample) {
-            lastValue = currentValue;
-            firstTrendSample = false;
-            fallingCount = 0;
-            break;
-        }
-
-        if (currentValue < lastValue - MIN_DELTA) {
-            fallingCount++;
-        } else {
-            fallingCount = 0;
-        }
-
-        lastValue = currentValue;
-
-        if (fallingCount >= FALL_THRESHOLD) {
-            measurement.status = MEASURE_FALL_DETECTED;
-        }
-
-        break;
+      if (updateTrend()) {
+          measurement.status = MEASURE_FALL_DETECTED;
+      }
+      break;
 
     case MEASURE_FALL_DETECTED:
       stopMeasureSequent();
@@ -675,7 +695,11 @@ void updateMeasure() {
       break;
 
     case MEASURE_STOPPING:
-      measurement.status = MEASURE_IDLE;
+      if (digitalRead(valve1.isClosePin) == LOW &&
+          digitalRead(valve3.isOpenPin) == LOW) {
+
+          measurement.status = MEASURE_IDLE;
+      }
       break;
   }
 }
@@ -699,8 +723,6 @@ void stopMeasureSequent() {
   startCloseValve(valve1, "");
 
   startOpenValve(valve3, "");
-
-  measurement.status = MEASURE_IDLE;
 }
 #pragma endregion
 
